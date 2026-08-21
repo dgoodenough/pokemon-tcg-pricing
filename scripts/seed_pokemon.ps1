@@ -24,13 +24,13 @@ $query = @'
 
 $body = @{ query = $query } | ConvertTo-Json -Compress
 Write-Host 'Querying PokeAPI GraphQL...'
-$resp = Invoke-WebRequest -UseBasicParsing -Method POST `
-    -Uri 'https://graphql.pokeapi.co/v1beta2' `
-    -Body $body `
-    -ContentType 'application/json'
-Write-Utf8 -Path $rawFile -Content $resp.Content
+# GraphQL answers 200 with an "errors" array when a query fails, so HTTP status alone
+# proves nothing. Validating that pokemonspecies actually came back stops an error
+# payload from being cached as raw/pokemon_species.json and parsed as data next run.
+$data = Invoke-CachedFetch -Uri 'https://graphql.pokeapi.co/v1beta2' -OutFile $rawFile `
+    -Method POST -Body $body -ContentType 'application/json' `
+    -Validate { param($j) $j.data.pokemonspecies -and $j.data.pokemonspecies.Count -gt 0 }
 
-$data = $resp.Content | ConvertFrom-Json
 $species = $data.data.pokemonspecies
 Write-Host "  Got $($species.Count) species."
 

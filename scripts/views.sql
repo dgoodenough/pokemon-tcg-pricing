@@ -3,12 +3,58 @@
 -- Re-runnable: each view is DROP+CREATE.
 --
 -- Conventions:
---   - "baseline" snapshot = Aug 14 2023 01:47 (oldest full-catalog dump)
---   - "current" snapshot  = May 24 2026 12:59 (newest)
+--   - "baseline" snapshot = the OLDEST captured_at in fact_price
+--   - "current" snapshot  = the NEWEST captured_at in fact_price
+--     Both are resolved at run time from mv_snapshot_meta; do not restate the dates
+--     here, they change with every import. Every snapshot in between is labelled
+--     'intermediate' and is currently filtered out by every downstream view.
 --   - All price comparisons unless otherwise noted: NM condition, normal variant
 --   - Cards needing >=$5 baseline to avoid micro-cap noise where signal is meaningful
 
 SET TimeZone = 'UTC';   -- DuckDB will accept this even if not configured
+
+-- =================================================================================
+-- Shared macros. Definitions that were previously copy-pasted across views live
+-- here so the ladder/gate is one decision instead of eight.
+-- =================================================================================
+
+-- Which printing represents a card when several are priced. Lower rank wins.
+-- Callers order by (variant_priority, price_market DESC); the price tiebreak only
+-- applies within a rank, so anything landing in ELSE 9 is still resolved by price
+-- and can change identity between snapshots.
+CREATE OR REPLACE MACRO variant_priority(rarity, variant_key) AS
+  CASE
+    WHEN rarity IN ('Common','Uncommon','Rare') THEN
+      CASE variant_key
+        WHEN 'normal'             THEN 1
+        WHEN 'reverseHolofoil'    THEN 2
+        WHEN 'holofoil'           THEN 3
+        WHEN '1stEdition'         THEN 4
+        WHEN 'unlimited'          THEN 5
+        ELSE 9 END
+    ELSE
+      CASE variant_key
+        WHEN 'holofoil'           THEN 1
+        WHEN 'reverseHolofoil'    THEN 2
+        WHEN 'normal'             THEN 3
+        WHEN '1stEditionHolofoil' THEN 4
+        WHEN 'unlimitedHolofoil'  THEN 5
+        ELSE 9 END
+  END;
+
+-- Condition prices should decay NM >= LP >= MP >= HP >= DMG, within 15% slack.
+-- Two conditions, both needed:
+--   1. adjacent ordering  - each tier within 15% of the tier above it. This is what
+--      rejects middle inversions (MP printed above LP on thin data), and it is the
+--      bulk of the gate's discriminating power.
+--   2. absolute cap       - no tier exceeds NM by more than 15%. Without this the
+--      adjacent slack compounds to 1.15^4 = 1.749, admitting cards whose DMG prints
+--      at 175% of NM.
+-- Dropping (1) in favour of (2) alone looks equivalent but is not: measured on this
+-- database it admits 1305 middle-inverted cards to close a hole affecting 4.
+CREATE OR REPLACE MACRO condition_monotonic_ok(nm, lp, mp, hp, dmg) AS
+  (lp <= nm * 1.15 AND mp <= lp * 1.15 AND hp <= mp * 1.15 AND dmg <= hp * 1.15
+   AND mp <= nm * 1.15 AND hp <= nm * 1.15 AND dmg <= nm * 1.15);
 
 -- =================================================================================
 -- mv_snapshot_meta: timestamps and labels we keep referring to in queries.
@@ -88,12 +134,7 @@ CREATE TABLE mv_pokemon_index AS
 WITH primary_variant_price AS (
   SELECT
     fp.card_id, fp.captured_at, c.pokemon_key, c.rarity, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
   WHERE fp.condition_id='NM'
     AND fp.captured_at IN (SELECT captured_at FROM mv_snapshot_meta WHERE role IN ('baseline','current'))
@@ -179,24 +220,7 @@ WITH primary_variant_price AS (
     fp.captured_at,
     c.rarity,
     fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key
-          WHEN 'normal'           THEN 1
-          WHEN 'reverseHolofoil'  THEN 2
-          WHEN 'holofoil'         THEN 3
-          WHEN '1stEdition'       THEN 4
-          WHEN 'unlimited'        THEN 5
-          ELSE 9 END
-      ELSE
-        CASE fp.variant_key
-          WHEN 'holofoil'           THEN 1
-          WHEN 'reverseHolofoil'    THEN 2
-          WHEN 'normal'             THEN 3
-          WHEN '1stEditionHolofoil' THEN 4
-          WHEN 'unlimitedHolofoil'  THEN 5
-          ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp
   JOIN dim_card c ON c.card_id = fp.card_id
   WHERE fp.condition_id = 'NM'
@@ -261,6 +285,27 @@ current AS (
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
     AND condition_id = 'NM' AND variant_key = 'normal' AND price_market > 0
   GROUP BY c.set_id
+),
+-- Same apples-to-apples restriction mv_pokemon_index already applies: only cards
+-- priced in BOTH snapshots. Comparing SUM(baseline) against SUM(current) over
+-- whatever happened to be priced in each measures TCGplayer's coverage as much as
+-- the market -- a set that gains a priced card between snapshots books the whole
+-- new card as appreciation.
+matched AS (
+  SELECT c.set_id,
+         COUNT(*)             AS matched_cards,
+         SUM(b.price_market)  AS total_baseline_matched,
+         SUM(cu.price_market) AS total_current_matched
+  FROM fact_price b
+  JOIN fact_price cu ON cu.card_id      = b.card_id
+                    AND cu.variant_key  = b.variant_key
+                    AND cu.condition_id = b.condition_id
+                    AND cu.captured_at  = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
+                    AND cu.price_market > 0
+  JOIN dim_card c ON c.card_id = b.card_id
+  WHERE b.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'baseline')
+    AND b.condition_id = 'NM' AND b.variant_key = 'normal' AND b.price_market > 0
+  GROUP BY c.set_id
 )
 SELECT
   s.set_id,
@@ -271,13 +316,23 @@ SELECT
   s.total AS catalog_total,
   COALESCE(b.priced_cards, 0) AS priced_baseline,
   COALESCE(cu.priced_cards, 0) AS priced_current,
+  -- "What the set is worth" -- whole priced population at each snapshot.
   ROUND(b.total,  2) AS total_value_baseline,
   ROUND(cu.total, 2) AS total_value_current,
-  ROUND(100.0 * (cu.total - b.total) / NULLIF(b.total, 0), 1) AS pct_change,
+  -- "How much comparable cards moved" -- the matched population only. These are
+  -- different questions and deliberately kept as different columns.
+  COALESCE(m.matched_cards, 0)          AS matched_cards,
+  ROUND(m.total_baseline_matched,  2)   AS total_value_baseline_matched,
+  ROUND(m.total_current_matched,   2)   AS total_value_current_matched,
+  ROUND(100.0 * (m.total_current_matched - m.total_baseline_matched)
+       / NULLIF(m.total_baseline_matched, 0), 1) AS pct_change,
+  -- Retained for reference: the old population-contaminated figure.
+  ROUND(100.0 * (cu.total - b.total) / NULLIF(b.total, 0), 1) AS pct_change_unmatched,
   ROUND(cu.total / NULLIF(cu.priced_cards, 0), 2) AS avg_card_value_current
 FROM dim_set s
 LEFT JOIN baseline b ON b.set_id = s.set_id
 LEFT JOIN current  cu ON cu.set_id = s.set_id
+LEFT JOIN matched  m  ON m.set_id = s.set_id
 WHERE cu.priced_cards IS NOT NULL;   -- only show sets present in the current snapshot
 
 -- =================================================================================
@@ -302,24 +357,7 @@ WITH primary_variant_price AS (
   SELECT
     fp.card_id, c.rarity, c.set_id, c.pokemon_key, c.name AS card_name, c.number,
     fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key
-          WHEN 'normal'           THEN 1
-          WHEN 'reverseHolofoil'  THEN 2
-          WHEN 'holofoil'         THEN 3
-          WHEN '1stEdition'       THEN 4
-          WHEN 'unlimited'        THEN 5
-          ELSE 9 END
-      ELSE
-        CASE fp.variant_key
-          WHEN 'holofoil'           THEN 1
-          WHEN 'reverseHolofoil'    THEN 2
-          WHEN 'normal'             THEN 3
-          WHEN '1stEditionHolofoil' THEN 4
-          WHEN 'unlimitedHolofoil'  THEN 5
-          ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp
   JOIN dim_card c ON c.card_id = fp.card_id
   WHERE fp.condition_id = 'NM'
@@ -413,12 +451,7 @@ CREATE TABLE mv_pokemon_premium_change AS
 WITH primary_variant_price AS (
   SELECT
     fp.card_id, fp.captured_at, c.rarity, c.set_id, c.pokemon_key, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
   WHERE fp.condition_id='NM'
     AND fp.captured_at IN (
@@ -498,12 +531,7 @@ CREATE TABLE mv_pokemon_premium_by_rarity AS
 WITH primary_variant_price AS (
   SELECT
     fp.card_id, c.rarity, c.set_id, c.pokemon_key, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
   WHERE fp.condition_id='NM'
     AND fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
@@ -671,8 +699,8 @@ SELECT
   ROUND(hp/nm, 3)     AS hp_to_nm,
   ROUND(dmg/nm,3)     AS dmg_to_nm,
   ROUND((hp/nm + dmg/nm)/2.0, 3) AS composite_score,
-  -- Monotonic-decay sanity check: NM >= LP >= MP >= HP >= DMG within 15% slack
-  (lp <= nm * 1.15 AND mp <= lp * 1.15 AND hp <= mp * 1.15 AND dmg <= hp * 1.15) AS monotonic_ok,
+  -- Monotonic-decay sanity check: see condition_monotonic_ok at the top of this file.
+  condition_monotonic_ok(nm, lp, mp, hp, dmg) AS monotonic_ok,
   -- Confounder gate: cards >= 18 months old are reliable; younger cards are flagged
   (days_since_release >= 540) AS old_enough,
   -- Class bucket
@@ -681,8 +709,7 @@ SELECT
     WHEN (hp/nm + dmg/nm)/2.0 <= 0.3 THEN 'collector'
     ELSE 'gray' END AS meta_class,
   -- Trustworthy = passed both sanity gates
-  ((lp <= nm * 1.15 AND mp <= lp * 1.15 AND hp <= mp * 1.15 AND dmg <= hp * 1.15)
-   AND days_since_release >= 540) AS reliable
+  (condition_monotonic_ok(nm, lp, mp, hp, dmg) AND days_since_release >= 540) AS reliable
 FROM pivoted;
 
 -- =================================================================================
@@ -706,14 +733,7 @@ WITH primary_variant_price AS (
     fp.card_id, fp.variant_key, c.set_id, c.rarity, c.pokemon_key, c.name, c.number,
     c.supertype, s.name AS set_name, s.release_date,
     fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key
-          WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key
-          WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp
   JOIN dim_card c ON c.card_id = fp.card_id
   JOIN dim_set  s ON s.set_id  = c.set_id
@@ -800,6 +820,24 @@ SELECT
   -- composite_buy_score: how undervalued * (1 + pokemon momentum)
   -- undervalue weight: (1 - below_cohort_ratio) — bigger when price is way under median
   -- momentum weight: clamped to (0, 5) range to avoid runaway from huge premium deltas
+  --
+  -- Measured on this database (5 snapshots, 2327 candidates) rather than assumed:
+  --   undervalue term  range 0.20-0.93  (4.67x), SD(log) 0.387
+  --   momentum term    range 1.00-2.88  (2.88x), SD(log) 0.087
+  --   Spearman(score, undervalue) = 0.978    Spearman(score, momentum) = 0.062
+  --   59.6% of candidates have premium_delta = 0, so the momentum term is exactly
+  --   1.0 -- inert -- for three candidates in five.
+  -- The clamp at 5 has never bound; the largest observed premium_delta is 1.88. So
+  -- the ranking is effectively the undervaluation term, NOT a popularity ordering.
+  -- Do not "rebalance" these weights without re-measuring: standardising the two
+  -- terms and combining additively would GIVE the momentum term influence it does
+  -- not currently have.
+  --
+  -- Separately: premium_delta is a two-point difference between the oldest and newest
+  -- snapshot. Measured across the 2026-05-24 and 2026-08-21 captures, that difference
+  -- is reproducible (Spearman 0.94 when the endpoint moves 3 months, 81/100 of the top
+  -- movers persist) but carries no forward signal (Spearman 0.117 against the actual
+  -- next-3-month return). It describes what already happened; "momentum" oversells it.
   ROUND(
     (1 - s.below_cohort_ratio) * (1 + LEAST(GREATEST(s.pokemon_premium_delta, 0), 5)),
     3
@@ -818,12 +856,7 @@ WITH primary_variant_price AS (
     fp.card_id, fp.variant_key, c.set_id, c.rarity, c.pokemon_key, c.name, c.number,
     c.supertype, s.name AS set_name, s.release_date,
     fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp
   JOIN dim_card c ON c.card_id = fp.card_id
   JOIN dim_set  s ON s.set_id  = c.set_id
@@ -931,22 +964,46 @@ LEFT JOIN latest_price lp ON lp.card_id = i.card_id
 -- see how the collection has moved over time.
 -- =================================================================================
 DROP TABLE IF EXISTS mv_inventory_snapshot_history;
+-- Joining fact_price on captured_at::DATE = snapshot_date failed two ways at once.
+-- Nothing stops two imports landing on one calendar day (filenames carry HHMMSS and
+-- the import only clears its own exact timestamp), so every matching line multiplied
+-- by the number of captures that day: 2023-09-04 reported 270 copies against 142 held.
+-- And because the price join was INNER, any line with no price that day silently left
+-- the totals with no column reporting the shortfall.
+--
+-- Fixed by collapsing prices to one row per (card, variant, condition, date) -- latest
+-- capture within the day wins -- then LEFT JOINing, so quantities come only from the
+-- inventory table and unpriced lines are counted and reported rather than dropped.
 CREATE TABLE mv_inventory_snapshot_history AS
+WITH price_of_day AS (
+  SELECT card_id, variant_key, condition_id, captured_at::DATE AS price_date,
+         price_market, price_low, price_high
+  FROM fact_price
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY card_id, variant_key, condition_id, captured_at::DATE
+    ORDER BY captured_at DESC
+  ) = 1
+)
 SELECT
   i.snapshot_date,
   COUNT(DISTINCT i.card_id)                                  AS unique_cards,
   SUM(i.qty)                                                 AS total_copies,
   COUNT(DISTINCT c.set_id)                                   AS distinct_sets,
   COUNT(DISTINCT c.pokemon_key) FILTER (WHERE c.supertype LIKE 'Pok%') AS distinct_pokemon,
-  ROUND(SUM(i.qty * fp.price_market), 2)                     AS value_at_snapshot_market,
-  ROUND(SUM(i.qty * fp.price_low),    2)                     AS value_at_snapshot_low,
-  ROUND(SUM(i.qty * fp.price_high),   2)                     AS value_at_snapshot_high
+  ROUND(SUM(i.qty * p.price_market), 2)                      AS value_at_snapshot_market,
+  ROUND(SUM(i.qty * p.price_low),    2)                      AS value_at_snapshot_low,
+  ROUND(SUM(i.qty * p.price_high),   2)                      AS value_at_snapshot_high,
+  -- Coverage: how much of the collection the value figures actually rest on.
+  COUNT(*)                                                   AS total_lines,
+  COUNT(p.price_market)                                      AS priced_lines,
+  ROUND(100.0 * COUNT(p.price_market) / NULLIF(COUNT(*), 0), 1) AS price_coverage_pct,
+  SUM(i.qty) FILTER (WHERE p.price_market IS NULL)           AS unpriced_copies
 FROM fact_inventory_snapshot i
 JOIN dim_card c ON c.card_id = i.card_id
-JOIN fact_price fp ON fp.card_id = i.card_id
-                  AND fp.variant_key = i.variant_key
-                  AND fp.condition_id = i.condition_id
-                  AND fp.captured_at::DATE = i.snapshot_date
+LEFT JOIN price_of_day p ON p.card_id      = i.card_id
+                        AND p.variant_key  = i.variant_key
+                        AND p.condition_id = i.condition_id
+                        AND p.price_date   = i.snapshot_date
 GROUP BY i.snapshot_date
 ORDER BY i.snapshot_date;
 
@@ -960,12 +1017,7 @@ CREATE TABLE mv_set_completion AS
 WITH primary_variant_price AS (
   SELECT
     fp.card_id, c.set_id, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
+    variant_priority(c.rarity, fp.variant_key) AS variant_priority
   FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
   WHERE fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
     AND fp.condition_id='NM' AND fp.price_market > 0

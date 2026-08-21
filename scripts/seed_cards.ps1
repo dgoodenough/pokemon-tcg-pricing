@@ -16,23 +16,11 @@ do {
         Write-Host ('Page {0}: cached' -f $page)
     } else {
         $uri = "https://api.pokemontcg.io/v2/cards?pageSize=$pageSize&page=$page"
-        $attempt = 0
-        $maxAttempts = 5
-        while ($attempt -lt $maxAttempts) {
-            $attempt++
-            try {
-                Write-Host ('Page {0}: fetching (attempt {1})...' -f $page, $attempt)
-                Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $pageFile -TimeoutSec 60
-                Start-Sleep -Milliseconds 200
-                break
-            } catch {
-                $wait = [int][math]::Pow(2, $attempt)
-                Write-Host ('  attempt {0} failed: {1}. Retrying in {2}s...' -f $attempt, $_.Exception.Message, $wait)
-                if (Test-Path $pageFile) { Remove-Item $pageFile -Force }
-                if ($attempt -ge $maxAttempts) { throw "Failed to fetch page $page after $maxAttempts attempts." }
-                Start-Sleep -Seconds $wait
-            }
-        }
+        Write-Host ('Page {0}: fetching...' -f $page)
+        # Retry/backoff and response validation now live in Invoke-CachedFetch, so
+        # seed_sets and seed_pokemon get the same hardening instead of none.
+        Invoke-CachedFetch -Uri $uri -OutFile $pageFile `
+            -Validate { param($j) $null -ne $j.data } | Out-Null
     }
     $j = Read-Utf8Json -Path $pageFile
     if ($null -eq $total) { $total = $j.totalCount }
