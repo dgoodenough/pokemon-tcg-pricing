@@ -442,7 +442,7 @@ WHERE price_rank = 1;
 -- Re-import repair: earlier versions of this script filed Shadowless copies under the
 -- Base Set variants, and copied shared-number rows onto every card with that number.
 -- Remove rows this same file would have written that way and no longer does. Everything
--- else on this date stays.
+-- else on this date stays, including rows that came from a later export the same day.
 DELETE FROM fact_inventory_snapshot AS i
 WHERE i.snapshot_date = DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE
   AND EXISTS (
@@ -461,11 +461,50 @@ WHERE i.snapshot_date = DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE
       AND k.variant_key = i.variant_key
       AND k.condition_id = i.condition_id
       AND k.key_qty > 0
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM fact_price later
+    WHERE later.source_id = 'tcgplayer'
+      AND later.card_id = i.card_id
+      AND later.variant_key = i.variant_key
+      AND later.condition_id = i.condition_id
+      AND later.captured_at::DATE = i.snapshot_date
+      AND later.captured_at > TIMESTAMP '$captureAt'
+      AND later.listing_count = i.qty
+  );
+
+-- Inventory keeps one row per day, so with several exports in a day the latest one that
+-- lists a key decides its quantity, whatever order the files are imported in.
+-- fact_price.listing_count holds the quantity each export reported.
+--
+-- This file reports zero copies: remove the row if an earlier export that day wrote it.
+DELETE FROM fact_inventory_snapshot AS i
+WHERE i.snapshot_date = DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE
+  AND EXISTS (
+    SELECT 1
+    FROM keyed_tcg k
+    WHERE k.card_id = i.card_id
+      AND k.variant_key = i.variant_key
+      AND k.condition_id = i.condition_id
+      AND k.key_qty = 0
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM fact_price earlier
+    WHERE earlier.source_id = 'tcgplayer'
+      AND earlier.card_id = i.card_id
+      AND earlier.variant_key = i.variant_key
+      AND earlier.condition_id = i.condition_id
+      AND earlier.captured_at::DATE = i.snapshot_date
+      AND earlier.captured_at < TIMESTAMP '$captureAt'
+      AND earlier.listing_count = i.qty
   );
 
 -- Dual-write: rows with Total Quantity > 0 are the seller's actual inventory.
 -- Upsert into fact_inventory_snapshot keyed by snapshot_date (no time-of-day).
 -- key_qty is already the total for the key, so re-importing the file does not add to it.
+-- Keys that a later export the same day also lists are left to that export.
 INSERT INTO fact_inventory_snapshot (snapshot_date, card_id, variant_key, condition_id, qty)
 SELECT
   DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE AS snapshot_date,
@@ -473,9 +512,20 @@ SELECT
   variant_key,
   condition_id,
   key_qty AS qty
-FROM keyed_tcg
+FROM keyed_tcg k
 WHERE price_rank = 1
   AND key_qty > 0
+  AND NOT EXISTS (
+    SELECT 1
+    FROM fact_price later
+    WHERE later.source_id = 'tcgplayer'
+      AND later.card_id = k.card_id
+      AND later.variant_key = k.variant_key
+      AND later.condition_id = k.condition_id
+      AND later.captured_at::DATE = TIMESTAMP '$captureAt'::DATE
+      AND later.captured_at > TIMESTAMP '$captureAt'
+      AND later.listing_count IS NOT NULL
+  )
 ON CONFLICT (snapshot_date, card_id, variant_key, condition_id) DO UPDATE SET qty = excluded.qty;
 
 -- Quarantine unmatched rows into card_alias so we can review patterns

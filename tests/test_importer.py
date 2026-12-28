@@ -145,3 +145,37 @@ def test_shadowless_reaches_the_views(db):
     assert float(db.one("SELECT total_value_current AS v FROM mv_set_value")["v"]) == 400
     owned = db.one("SELECT total_copies_owned, owned_value FROM mv_set_completion")
     assert (owned["total_copies_owned"], float(owned["owned_value"])) == (3, 2200)
+
+
+MORNING, EVENING = "2026-05-24 09:00:00", "2026-05-24 18:00:00"
+ORDERS = ["ME", "EM", "MEM", "MEME"]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize(
+    "morning, evening, expected",
+    [
+        ([staged(1, "holofoil", 400, 3)], [staged(1, "holofoil", 400, 1)], {"holofoil": 1}),
+        # Sold during the day: the evening export lists the card with zero copies.
+        ([staged(1, "holofoil", 400, 1)], [staged(1, "holofoil", 400, 0)], {}),
+        # A blank quantity says nothing, so the morning's count stands.
+        ([staged(1, "holofoil", 400, 1)], [staged(1, "holofoil", 400, "")], {"holofoil": 1}),
+        # The re-import repair must not take the evening's Base Set copies for misfiled ones.
+        (
+            [staged(2, "holofoil", 900, 2, **SHADOWLESS)],
+            [staged(1, "holofoil", 400, 2)],
+            {"holofoil": 2, "shadowlessHolofoil": 2},
+        ),
+    ],
+)
+def test_latest_export_of_the_day_decides_quantity(db, order, morning, evening, expected):
+    for when in order:
+        db.run_import(*((morning, MORNING) if when == "M" else (evening, EVENING)))
+    assert inventory(db) == {("base1-4", v): q for v, q in expected.items()}
+
+
+def test_zero_quantity_keeps_inventory_no_export_wrote(db):
+    db.con.execute("INSERT INTO fact_inventory_snapshot VALUES (DATE '2026-05-24', 'base1-4', 'holofoil', 'NM', 5, 80, 'by hand')")
+    for at in (MORNING, EVENING):
+        db.run_import([staged(1, "holofoil", 400, 0)], at)
+    assert inventory(db) == {("base1-4", "holofoil"): 5}

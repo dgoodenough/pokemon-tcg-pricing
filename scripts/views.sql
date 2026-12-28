@@ -36,6 +36,20 @@ FROM labeled
 ORDER BY captured_at;
 
 -- =================================================================================
+-- _price (temp): fact_price with ONE row per capture, card, variant and condition.
+-- fact_price is also keyed by source, so joining it directly repeats a card once per
+-- source. The TCGplayer export wins, then the first source_id alphabetically. Every view
+-- below reads this table, never fact_price.
+-- =================================================================================
+CREATE OR REPLACE TEMP TABLE _price AS
+SELECT *
+FROM fact_price
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY captured_at, card_id, variant_key, condition_id
+  ORDER BY CASE WHEN source_id = 'tcgplayer' THEN 0 ELSE 1 END, source_id
+) = 1;
+
+-- =================================================================================
 -- _ranked_price (temp): every NM price in the baseline and current snapshots, ranked by
 -- how well its variant stands for the card. This is the only variant priority list;
 -- every view that needs one price per card reads it through the two tables below.
@@ -73,7 +87,7 @@ SELECT
         WHEN 'shadowless'         THEN 7
         ELSE 9 END
   END AS variant_rank
-FROM fact_price fp
+FROM _price fp
 JOIN mv_snapshot_meta sm ON sm.captured_at = fp.captured_at AND sm.role IN ('baseline','current')
 JOIN dim_card c ON c.card_id = fp.card_id
 WHERE fp.condition_id = 'NM'
@@ -470,7 +484,7 @@ DROP TABLE IF EXISTS mv_artist_premium;
 CREATE TABLE mv_artist_premium AS
 WITH current AS (
   SELECT c.artist, c.rarity, fp.price_market
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
+  FROM _price fp JOIN dim_card c ON c.card_id = fp.card_id
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
     AND condition_id = 'NM' AND variant_key = 'normal'
     AND price_market > 0
@@ -507,7 +521,7 @@ DROP TABLE IF EXISTS mv_variant_premium;
 CREATE TABLE mv_variant_premium AS
 WITH snap AS (
   SELECT card_id, variant_key, price_market
-  FROM fact_price
+  FROM _price
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
     AND condition_id = 'NM' AND price_market > 0
 ),
@@ -567,7 +581,7 @@ WITH pivoted AS (
     MAX(CASE WHEN condition_id='MP'  THEN price_market END) AS mp,
     MAX(CASE WHEN condition_id='HP'  THEN price_market END) AS hp,
     MAX(CASE WHEN condition_id='DMG' THEN price_market END) AS dmg
-  FROM fact_price fp
+  FROM _price fp
   JOIN dim_card c ON c.card_id = fp.card_id
   JOIN dim_set  s ON s.set_id  = c.set_id
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
@@ -659,7 +673,7 @@ cohort AS (
 -- Liquidity proxy: card has both NM and at least one played-condition price
 liquidity AS (
   SELECT DISTINCT card_id, variant_key
-  FROM fact_price
+  FROM _price
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
     AND price_market > 0
     AND condition_id IN ('LP','MP','HP','DMG')
@@ -806,7 +820,7 @@ WITH latest_inventory AS (
 ),
 latest_price AS (
   SELECT card_id, variant_key, condition_id, price_market
-  FROM fact_price
+  FROM _price
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
 )
 SELECT
@@ -832,24 +846,38 @@ LEFT JOIN latest_price lp ON lp.card_id = i.card_id
 -- =================================================================================
 -- mv_inventory_snapshot_history: per-snapshot total inventory value, lets you
 -- see how the collection has moved over time.
+--
+-- Inventory has one row per day but prices can have several captures that day, so each
+-- inventory row takes the latest one. Copies with no market price that day still count in
+-- the copy and card totals; unpriced_copies says how many the values leave out.
 -- =================================================================================
 DROP TABLE IF EXISTS mv_inventory_snapshot_history;
 CREATE TABLE mv_inventory_snapshot_history AS
+WITH daily_price AS (
+  SELECT captured_at::DATE AS price_date, card_id, variant_key, condition_id,
+         price_market, price_low, price_high
+  FROM _price
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY captured_at::DATE, card_id, variant_key, condition_id
+    ORDER BY CASE WHEN source_id = 'tcgplayer' THEN 0 ELSE 1 END, source_id, captured_at DESC
+  ) = 1
+)
 SELECT
   i.snapshot_date,
   COUNT(DISTINCT i.card_id)                                  AS unique_cards,
   SUM(i.qty)                                                 AS total_copies,
   COUNT(DISTINCT c.set_id)                                   AS distinct_sets,
   COUNT(DISTINCT c.pokemon_key) FILTER (WHERE c.supertype LIKE 'Pok%') AS distinct_pokemon,
+  COALESCE(SUM(i.qty) FILTER (WHERE fp.price_market IS NULL), 0) AS unpriced_copies,
   ROUND(SUM(i.qty * fp.price_market), 2)                     AS value_at_snapshot_market,
   ROUND(SUM(i.qty * fp.price_low),    2)                     AS value_at_snapshot_low,
   ROUND(SUM(i.qty * fp.price_high),   2)                     AS value_at_snapshot_high
 FROM fact_inventory_snapshot i
 JOIN dim_card c ON c.card_id = i.card_id
-JOIN fact_price fp ON fp.card_id = i.card_id
-                  AND fp.variant_key = i.variant_key
-                  AND fp.condition_id = i.condition_id
-                  AND fp.captured_at::DATE = i.snapshot_date
+LEFT JOIN daily_price fp ON fp.card_id = i.card_id
+                        AND fp.variant_key = i.variant_key
+                        AND fp.condition_id = i.condition_id
+                        AND fp.price_date = i.snapshot_date
 GROUP BY i.snapshot_date
 ORDER BY i.snapshot_date;
 

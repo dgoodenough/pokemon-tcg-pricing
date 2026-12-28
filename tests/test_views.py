@@ -115,3 +115,57 @@ def test_snapshot_roles_with_three_snapshots(db):
     db.build_views()
     roles = db.rows("SELECT role FROM mv_snapshot_meta ORDER BY captured_at")
     assert roles == [("baseline",), ("intermediate",), ("current",)]
+
+
+def own(db, card_id, variant, qty, condition="NM"):
+    db.con.execute(
+        "INSERT INTO fact_inventory_snapshot (snapshot_date, card_id, variant_key, condition_id, qty)"
+        " VALUES (DATE '2026-05-24', ?, ?, ?, ?)",
+        [card_id, variant, condition, qty],
+    )
+
+
+HISTORY = "SELECT total_copies, unpriced_copies, value_at_snapshot_market::DOUBLE FROM mv_inventory_snapshot_history"
+
+
+def test_history_uses_the_latest_capture_of_the_day(db):
+    db.add_card("base1-4", "Charizard", "Rare Holo")
+    db.add_price("base1-4", "holofoil", 300, "2026-05-24 09:00:00")
+    db.add_price("base1-4", "holofoil", 400, "2026-05-24 18:00:00")
+    db.add_price("base1-4", "holofoil", 999, "2026-05-25 00:00:00")
+    own(db, "base1-4", "holofoil", 2)
+    db.build_views()
+    assert db.rows(HISTORY) == [(2, 0, 800.0)]
+
+
+def test_history_counts_copies_without_a_price(db):
+    db.add_card("base1-4", "Charizard", "Rare Holo")
+    db.add_card("base1-58", "Pikachu", "Common")
+    db.add_price("base1-4", "holofoil", 400)
+    db.add_price("base1-58", "normal", None)
+    own(db, "base1-4", "holofoil", 1)
+    own(db, "base1-4", "holofoil", 5, "LP")  # no price row
+    own(db, "base1-58", "normal", 3)  # price row without a market price
+    db.build_views()
+    assert db.rows(HISTORY) == [(9, 8, 400.0)]
+
+
+def test_a_second_price_source_does_not_repeat_cards(db):
+    for n in range(1, 11):
+        db.add_card(f"base1-{n}", "Pikachu", "Common")
+        for condition, price in {"NM": 10, "LP": 9, "MP": 8, "HP": 7, "DMG": 6}.items():
+            db.add_price(f"base1-{n}", "normal", price, condition=condition)
+        db.add_price(f"base1-{n}", "reverseHolofoil", 20)
+    db.con.execute("UPDATE dim_card SET artist = 'Someone'")
+    own(db, "base1-1", "normal", 1)
+    db.build_views()
+    views = [r[0] for r in db.rows("SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'mv_%'")]
+    before = {v: db.rows(f"SELECT * FROM {v} ORDER BY ALL") for v in views}
+    db.con.execute(
+        "INSERT INTO fact_price (captured_at, card_id, variant_key, condition_id, source_id, price_market)"
+        " SELECT captured_at, card_id, variant_key, condition_id, 'ebay', price_market * 3 FROM fact_price"
+    )
+    db.build_views()
+    after = {v: db.rows(f"SELECT * FROM {v} ORDER BY ALL") for v in views}
+    assert [v for v in views if after[v] != before[v]] == []
+    assert before["mv_artist_premium"] and before["mv_meta_relevance"] and before["mv_inventory_value"]
