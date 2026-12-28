@@ -99,7 +99,8 @@ DuckDB · SQL · PowerShell · Chrome headless (HTML → PDF).
 
 Companion repo:
 **[pokemon-tcg-checklists](https://github.com/dgoodenough/pokemon-tcg-checklists)**, a
-printable collector-checklist and binder-grid generator over the same card domain.
+printable collector-checklist and binder-grid generator over the same card domain, with a
+[web Collection Builder](https://dgoodenough.github.io/pokemon-tcg-checklists/).
 
 ## License
 
