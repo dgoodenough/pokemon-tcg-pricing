@@ -165,6 +165,8 @@ CREATE TABLE IF NOT EXISTS card_override (
 INSERT INTO dim_variant (variant_key, label, display_order, era, description) VALUES
   ('1stEdition',         '1st Ed',      10, 'wotc',    'WOTC-era first edition non-holo'),
   ('1stEditionHolofoil', '1st Ed Holo', 20, 'wotc',    'WOTC-era first edition holofoil'),
+  ('shadowless',         'Shadowless',  24, 'wotc',    'Base Set shadowless (not 1st Edition) non-holo'),
+  ('shadowlessHolofoil', 'Shadowless Holo', 28, 'wotc', 'Base Set shadowless (not 1st Edition) holofoil'),
   ('unlimited',          'Unlimited',   30, 'wotc',    'WOTC-era unlimited non-holo'),
   ('unlimitedHolofoil',  'Unl. Holo',   40, 'wotc',    'WOTC-era unlimited holofoil'),
   ('normal',             'Regular',     50, 'modern',  'Standard non-foil printing'),
