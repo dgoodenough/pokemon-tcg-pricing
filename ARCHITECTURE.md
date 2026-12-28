@@ -35,7 +35,7 @@
 │  │  dim_set        173 rows                     │                             │
 │  │  dim_card     ~22k rows                      │   joined via               │
 │  │  dim_pokemon  1025 rows  ◄───── pokemon_key ─┤   normalized               │
-│  │  dim_variant    10 rows                      │   name keys                │
+│  │  dim_variant    12 rows                      │   name keys                │
 │  │  dim_condition  12 rows                      │                             │
 │  │  dim_source      5 rows                      │                             │
 │  └──────────────────────────────────────────────┘                             │
@@ -194,7 +194,8 @@ flowchart TB
   DC -.lookup.-> CA
   CA -.resolve.-> FP & FI
 
-  DC & DS & DP & DV & DCO & FP & FI & OF & CO --> MV
+  DC & DS & DP & DV & DCO & FP & FI --> MV
+  OF & CO -. planned .-> MV
   MV --> HTML --> PDF
 ```
 
@@ -382,8 +383,19 @@ analytics but they bound what we can confidently say:
    being dropped or matched to the wrong card. The curation workflow surfaces
    these for manual review.
 
-5. **Trust hierarchy:** `card_override` > `outlier_flag` (excludes) > raw fact.
-   Materialized views read the cleaned + curated view.
+5. **Trust hierarchy (planned, Phase 4):** `card_override` > `outlier_flag` (excludes) >
+   raw fact. The tables exist, but nothing writes to them and the views read the raw
+   facts. Two things need defining first: the JSON layout of `outlier_flag.scope_key`,
+   and which `card_override.field_name` values are allowed and what each one replaces.
 
-6. **No service, no UI yet.** Phase 1 is PowerShell + DuckDB CLI + static HTML.
+6. **One price per card, one rule.** `views.sql` ranks variants in a single place
+   (`_ranked_price`). `mv_primary_price` holds each card's price per snapshot, and
+   `mv_matched_price` pairs the same variant across baseline and current for price
+   changes. `mv_artist_premium` is the exception: it reads normal prints only.
+
+7. **Shadowless is a variant, not a set.** pokemontcg.io has one Base Set, so
+   TCGplayer's "Base Set (Shadowless)" rows map to `base1` with variant `shadowless` or
+   `shadowlessHolofoil`. Its 1st Edition rows keep the 1st Edition variants.
+
+8. **No service, no UI yet.** Phase 1 is PowerShell + DuckDB CLI + static HTML.
    We can add a Streamlit/Dash UI later if needed but they're not required.

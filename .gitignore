@@ -19,3 +19,7 @@ raw/
 
 # Generated reports — contain personal collection inventory + value/cost data
 reports/
+
+# Python test caches
+__pycache__/
+.pytest_cache/

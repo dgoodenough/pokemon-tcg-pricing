@@ -29,11 +29,12 @@ premiums, and buy/sell signals, all offline with no service required.
   premiums, and buy/sell signals. This is the fun part: hundreds of thousands of
   related markets are catnip for trying different ways to cut the data.
 - **Is honest about dirty, sparse data.** The design leans on quarantine-over-guess
-  crosswalking and a clear trust hierarchy (`card_override` > `outlier_flag` > raw
-  fact), and the views always read the cleaned, curated layer. ARCHITECTURE.md
-  documents where the model breaks and why, with evidence: thin top-of-market pricing,
-  promo-set cohort distortion (a measured **400× intra-cohort price spread**), and
-  meta-relevance confounds, each with the mitigation applied or planned.
+  crosswalking. A trust hierarchy (`card_override` > `outlier_flag` > raw fact) is
+  planned: the tables exist, but nothing fills them yet and the views read the raw
+  facts. ARCHITECTURE.md documents where the model breaks and why, with evidence: thin
+  top-of-market pricing, promo-set cohort distortion (a measured **400× intra-cohort
+  price spread**), and meta-relevance confounds, each with the mitigation applied or
+  planned.
 
 ## Where it's at
 
@@ -53,6 +54,36 @@ external sources ─► PowerShell ingestion ─► raw/ cache ─► DuckDB ─
  PokeAPI, TCGplayer     import_*.ps1)                      schema)  window     headless)
  CSV exports)                                                       fns)
 ```
+
+## Updating an existing database
+
+Snapshots imported before the `shadowless` variants existed are missing data. Base Set
+and Base Set (Shadowless) rows shared a key, so one of the two prices was dropped and
+their quantities overwrote each other. The CSV exports still hold the lost rows, so each
+one has to be imported again. In PowerShell, from the repo root:
+
+```powershell
+. .\scripts\common.ps1
+Copy-Item $DbPath "$DbPath.bak"                          # 1. back up
+Invoke-Duck -ReadFile "$PWD\scripts\schema.sql"          # 2. add the new variants
+Get-ChildItem 'C:\path\to\exports' -Filter '*_????????_??????.csv' | Sort-Object Name |
+  ForEach-Object { .\scripts\import_tcgplayer_prices.ps1 -CsvPath $_.FullName }  # 3. re-import every export
+Invoke-Duck -ReadFile "$PWD\scripts\views.sql"           # 4. rebuild the views
+```
+
+Re-import every snapshot, not only the latest, or changes over time will compare fixed
+data with unfixed data. Re-importing a file replaces its own rows and does not double
+quantities. Each import lists any products that still share a key and which price it used.
+
+## Tests
+
+```
+pip install -r tests/requirements.txt
+python -m pytest tests
+```
+
+They run the real SQL on made-up rows. The two tests that run the PowerShell importer
+need `pwsh` and are skipped without it.
 
 ## What's excluded
 
