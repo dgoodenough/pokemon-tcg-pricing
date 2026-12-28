@@ -5,7 +5,9 @@
 -- Conventions:
 --   - "baseline" snapshot = Aug 14 2023 01:47 (oldest full-catalog dump)
 --   - "current" snapshot  = May 24 2026 12:59 (newest)
---   - All price comparisons unless otherwise noted: NM condition, normal variant
+--   - All price comparisons unless otherwise noted: NM condition, one primary variant
+--     per card (mv_primary_price; mv_matched_price for baseline -> current changes)
+--   - With a single snapshot loaded, it is "current" and there is no baseline
 --   - Cards needing >=$5 baseline to avoid micro-cap noise where signal is meaningful
 
 SET TimeZone = 'UTC';   -- DuckDB will accept this even if not configured
@@ -26,29 +28,101 @@ WITH labeled AS (
 SELECT
   captured_at,
   snapshot_date,
-  CASE WHEN seq = 1 THEN 'baseline'
-       WHEN seq = (SELECT MAX(seq) FROM labeled) THEN 'current'
+  -- 'current' is tested first so that a lone snapshot still fills the current-based views.
+  CASE WHEN seq = (SELECT MAX(seq) FROM labeled) THEN 'current'
+       WHEN seq = 1 THEN 'baseline'
        ELSE 'intermediate' END AS role
 FROM labeled
 ORDER BY captured_at;
 
 -- =================================================================================
--- mv_top_movers: biggest absolute and percentage gainers (NM normal) between
--- baseline and current. Tie-break on absolute change so the top of the list
--- still shows real money even when small cards have crazy percentages.
+-- _price (temp): fact_price with ONE row per capture, card, variant and condition.
+-- fact_price is also keyed by source, so joining it directly repeats a card once per
+-- source. The TCGplayer export wins, then the first source_id alphabetically. Every view
+-- below reads this table, never fact_price.
+-- =================================================================================
+CREATE OR REPLACE TEMP TABLE _price AS
+SELECT *
+FROM fact_price
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY captured_at, card_id, variant_key, condition_id
+  ORDER BY CASE WHEN source_id = 'tcgplayer' THEN 0 ELSE 1 END, source_id
+) = 1;
+
+-- =================================================================================
+-- _ranked_price (temp): every NM price in the baseline and current snapshots, ranked by
+-- how well its variant stands for the card. This is the only variant priority list;
+-- every view that needs one price per card reads it through the two tables below.
+--
+--   Common / Uncommon / Rare: normal > reverseHolofoil > holofoil > 1stEdition
+--                             > unlimited > shadowless > shadowlessHolofoil > others
+--   Everything else:          holofoil > reverseHolofoil > normal > 1stEditionHolofoil
+--                             > unlimitedHolofoil > shadowlessHolofoil > shadowless > others
+--
+-- Shadowless is a scarce early printing, so it stands for a Base Set card only when no
+-- ordinary, 1st Edition or Unlimited price in that list exists.
+-- =================================================================================
+CREATE OR REPLACE TEMP TABLE _ranked_price AS
+SELECT
+  sm.role, fp.captured_at, fp.card_id, fp.variant_key, fp.price_market,
+  CASE
+    WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
+      CASE fp.variant_key
+        WHEN 'normal'             THEN 1
+        WHEN 'reverseHolofoil'    THEN 2
+        WHEN 'holofoil'           THEN 3
+        WHEN '1stEdition'         THEN 4
+        WHEN 'unlimited'          THEN 5
+        WHEN 'shadowless'         THEN 6
+        WHEN 'shadowlessHolofoil' THEN 7
+        ELSE 9 END
+    ELSE
+      CASE fp.variant_key
+        WHEN 'holofoil'           THEN 1
+        WHEN 'reverseHolofoil'    THEN 2
+        WHEN 'normal'             THEN 3
+        WHEN '1stEditionHolofoil' THEN 4
+        WHEN 'unlimitedHolofoil'  THEN 5
+        WHEN 'shadowlessHolofoil' THEN 6
+        WHEN 'shadowless'         THEN 7
+        ELSE 9 END
+  END AS variant_rank
+FROM _price fp
+JOIN mv_snapshot_meta sm ON sm.captured_at = fp.captured_at AND sm.role IN ('baseline','current')
+JOIN dim_card c ON c.card_id = fp.card_id
+WHERE fp.condition_id = 'NM'
+  AND fp.price_market > 0;
+
+-- =================================================================================
+-- mv_primary_price: ONE NM price per card per snapshot, from its best-ranked variant.
+-- =================================================================================
+DROP TABLE IF EXISTS mv_primary_price;
+CREATE TABLE mv_primary_price AS
+SELECT role, captured_at, card_id, variant_key, price_market
+FROM _ranked_price
+QUALIFY ROW_NUMBER() OVER (PARTITION BY role, card_id ORDER BY variant_rank, price_market DESC, variant_key) = 1;
+
+-- =================================================================================
+-- mv_matched_price: baseline and current NM price of the SAME variant, one row per card,
+-- using the best-ranked variant priced in both snapshots. Changes are computed from this,
+-- so a card whose normal price is missing from one snapshot is not compared with its holo.
+-- =================================================================================
+DROP TABLE IF EXISTS mv_matched_price;
+CREATE TABLE mv_matched_price AS
+SELECT b.card_id, b.variant_key, b.price_market AS price_baseline, cu.price_market AS price_current
+FROM _ranked_price b
+JOIN _ranked_price cu ON cu.card_id = b.card_id AND cu.variant_key = b.variant_key AND cu.role = 'current'
+WHERE b.role = 'baseline'
+QUALIFY ROW_NUMBER() OVER (PARTITION BY b.card_id ORDER BY b.variant_rank, cu.price_market DESC, b.variant_key) = 1;
+
+-- =================================================================================
+-- mv_top_movers: biggest absolute and percentage gainers (NM, one variant per card,
+-- the same one in both snapshots) between baseline and current. Tie-break on absolute
+-- change so the top of the list still shows real money even when small cards have crazy
+-- percentages.
 -- =================================================================================
 DROP TABLE IF EXISTS mv_top_movers;
 CREATE TABLE mv_top_movers AS
-WITH baseline AS (
-  SELECT card_id, variant_key, condition_id, price_market AS price_baseline
-  FROM fact_price
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'baseline')
-),
-current AS (
-  SELECT card_id, variant_key, condition_id, price_market AS price_current
-  FROM fact_price
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
-)
 SELECT
   c.card_id,
   c.name,
@@ -59,83 +133,46 @@ SELECT
   c.rarity,
   c.artist,
   c.pokemon_key,
-  b.variant_key,
-  b.condition_id,
-  ROUND(b.price_baseline, 2) AS price_baseline,
-  ROUND(cu.price_current, 2) AS price_current,
-  ROUND(cu.price_current - b.price_baseline, 2) AS price_delta,
-  ROUND(100.0 * (cu.price_current - b.price_baseline) / b.price_baseline, 1) AS pct_change
-FROM baseline b
-JOIN current cu USING (card_id, variant_key, condition_id)
-JOIN dim_card c ON c.card_id = b.card_id
+  m.variant_key,
+  'NM' AS condition_id,
+  ROUND(m.price_baseline, 2) AS price_baseline,
+  ROUND(m.price_current, 2) AS price_current,
+  ROUND(m.price_current - m.price_baseline, 2) AS price_delta,
+  ROUND(100.0 * (m.price_current - m.price_baseline) / m.price_baseline, 1) AS pct_change
+FROM mv_matched_price m
+JOIN dim_card c ON c.card_id = m.card_id
 JOIN dim_set s ON s.set_id  = c.set_id
-WHERE b.condition_id = 'NM'
-  AND b.variant_key = 'normal'
-  AND b.price_baseline >= 5
-  AND cu.price_current > 0;
+WHERE m.price_baseline >= 5;
 
 -- =================================================================================
 -- mv_pokemon_index: per-Pokemon aggregate value summary.
 --
--- Each card contributes ONE price per snapshot via the primary-variant model
--- (normal for Common/Uncommon/Rare; holofoil for everything else). Pokemon are
+-- Each card contributes ONE price via mv_primary_price; the trend columns use
+-- mv_matched_price (same cards, same variant in both snapshots). Pokemon are
 -- included if they have priced cards in the CURRENT snapshot. The trend columns
 -- (baseline_*, pct_change) are populated only when baseline data is also available;
 -- for Pokemon whose sets all post-date Aug 2023, those columns are NULL.
 -- =================================================================================
 DROP TABLE IF EXISTS mv_pokemon_index;
 CREATE TABLE mv_pokemon_index AS
-WITH primary_variant_price AS (
-  SELECT
-    fp.card_id, fp.captured_at, c.pokemon_key, c.rarity, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE fp.condition_id='NM'
-    AND fp.captured_at IN (SELECT captured_at FROM mv_snapshot_meta WHERE role IN ('baseline','current'))
-    AND fp.price_market > 0
-    AND c.pokemon_key IS NOT NULL AND c.pokemon_key <> ''
-),
-card_price AS (
-  SELECT card_id, captured_at, pokemon_key, price_market
-  FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id, captured_at ORDER BY variant_priority, price_market DESC) = 1
-),
-current_agg AS (
-  SELECT pokemon_key,
+WITH current_agg AS (
+  SELECT c.pokemon_key,
          COUNT(*)              AS card_count,
-         SUM(price_market)     AS total_value,
-         MAX(price_market)     AS max_price
-  FROM card_price
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-  GROUP BY pokemon_key
+         SUM(pp.price_market)  AS total_value,
+         MAX(pp.price_market)  AS max_price
+  FROM mv_primary_price pp JOIN dim_card c ON c.card_id = pp.card_id
+  WHERE pp.role = 'current'
+    AND c.pokemon_key IS NOT NULL AND c.pokemon_key <> ''
+  GROUP BY c.pokemon_key
 ),
-baseline_agg AS (
-  -- Only counts cards that ALSO exist in the current snapshot, so the change comparison
-  -- is apples-to-apples and not biased by missing card sets.
-  SELECT b.pokemon_key,
+matched AS (
+  SELECT c.pokemon_key,
          COUNT(*)              AS card_count_baseline,
-         SUM(b.price_market)   AS total_value_baseline,
-         MAX(b.price_market)   AS max_price_baseline
-  FROM card_price b
-  JOIN card_price cu ON cu.card_id = b.card_id
-   AND cu.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-  WHERE b.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='baseline')
-  GROUP BY b.pokemon_key
-),
-current_matched AS (
-  -- Current-side total restricted to the same cards counted in baseline_agg
-  SELECT cu.pokemon_key,
-         SUM(cu.price_market) AS total_value_current_matched
-  FROM card_price cu
-  JOIN card_price b ON b.card_id = cu.card_id
-   AND b.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='baseline')
-  WHERE cu.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-  GROUP BY cu.pokemon_key
+         SUM(m.price_baseline) AS total_value_baseline,
+         SUM(m.price_current)  AS total_value_current_matched
+  FROM mv_matched_price m JOIN dim_card c ON c.card_id = m.card_id
+  WHERE c.pokemon_key IS NOT NULL AND c.pokemon_key <> ''
+  GROUP BY c.pokemon_key
 )
 SELECT
   c.pokemon_key,
@@ -149,78 +186,30 @@ SELECT
   ROUND(c.total_value, 2)                                        AS total_value_current,
   ROUND(c.total_value / c.card_count, 2)                         AS avg_per_card_current,
   ROUND(c.max_price, 2)                                          AS max_card_current,
-  b.card_count_baseline,
-  ROUND(b.total_value_baseline, 2)                               AS total_value_baseline,
-  ROUND(cm.total_value_current_matched, 2)                       AS total_value_current_matched,
-  ROUND(cm.total_value_current_matched - b.total_value_baseline, 2) AS total_value_delta,
-  ROUND(100.0 * (cm.total_value_current_matched - b.total_value_baseline)
-       / NULLIF(b.total_value_baseline, 0), 1)                    AS pct_change
+  m.card_count_baseline,
+  ROUND(m.total_value_baseline, 2)                               AS total_value_baseline,
+  ROUND(m.total_value_current_matched, 2)                        AS total_value_current_matched,
+  ROUND(m.total_value_current_matched - m.total_value_baseline, 2) AS total_value_delta,
+  ROUND(100.0 * (m.total_value_current_matched - m.total_value_baseline)
+       / NULLIF(m.total_value_baseline, 0), 1)                    AS pct_change
 FROM current_agg c
-LEFT JOIN baseline_agg  b  USING (pokemon_key)
-LEFT JOIN current_matched cm USING (pokemon_key)
+LEFT JOIN matched       m USING (pokemon_key)
 LEFT JOIN dim_pokemon   p ON p.pokemon_key = c.pokemon_key
 WHERE c.card_count >= 3;
 
 -- =================================================================================
 -- mv_rarity_index: rarity-tier price performance, baseline -> current.
 --
--- For each card in each snapshot, we pick a SINGLE "primary" price using the variant
--- most natural for that rarity:
---   - Common / Uncommon / Rare           -> normal > reverseHolo > holofoil
---   - Everything else (holo, EX, GX, etc.) -> holofoil > normal > reverseHolo
--- Then we group by rarity. Cards must have a primary price in BOTH snapshots
--- to be eligible (so we're comparing apples to apples).
+-- Each card contributes a SINGLE price pair from mv_matched_price (the variant most
+-- natural for its rarity). Then we group by rarity. Cards must have that variant priced
+-- in BOTH snapshots to be eligible (so we're comparing apples to apples).
 -- =================================================================================
 DROP TABLE IF EXISTS mv_rarity_index;
 CREATE TABLE mv_rarity_index AS
-WITH primary_variant_price AS (
-  SELECT
-    fp.card_id,
-    fp.captured_at,
-    c.rarity,
-    fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key
-          WHEN 'normal'           THEN 1
-          WHEN 'reverseHolofoil'  THEN 2
-          WHEN 'holofoil'         THEN 3
-          WHEN '1stEdition'       THEN 4
-          WHEN 'unlimited'        THEN 5
-          ELSE 9 END
-      ELSE
-        CASE fp.variant_key
-          WHEN 'holofoil'           THEN 1
-          WHEN 'reverseHolofoil'    THEN 2
-          WHEN 'normal'             THEN 3
-          WHEN '1stEditionHolofoil' THEN 4
-          WHEN 'unlimitedHolofoil'  THEN 5
-          ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp
-  JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE fp.condition_id = 'NM'
-    AND fp.price_market > 0
-    AND c.rarity IS NOT NULL AND c.rarity <> ''
-),
-best_per_card AS (
-  SELECT card_id, captured_at, rarity, price_market
-  FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id, captured_at ORDER BY variant_priority, price_market DESC) = 1
-),
-baseline AS (
-  SELECT card_id, rarity, price_market AS p
-  FROM best_per_card
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'baseline')
-),
-current AS (
-  SELECT card_id, rarity, price_market AS p
-  FROM best_per_card
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
-),
-joined AS (
-  SELECT b.rarity, b.card_id, b.p AS p_baseline, cu.p AS p_current
-  FROM baseline b JOIN current cu USING (card_id)
+WITH joined AS (
+  SELECT c.rarity, m.card_id, m.price_baseline AS p_baseline, m.price_current AS p_current
+  FROM mv_matched_price m JOIN dim_card c ON c.card_id = m.card_id
+  WHERE c.rarity IS NOT NULL AND c.rarity <> ''
 )
 SELECT
   rarity,
@@ -244,22 +233,30 @@ ORDER BY weighted_pct_change DESC;
 
 -- =================================================================================
 -- mv_set_value: per-set total value at each snapshot, set completion arithmetic.
--- Useful for "what does it cost to buy this entire set NM?"
+-- Useful for "what does it cost to buy this entire set NM?" Each card counts once, at its
+-- primary variant, so holofoil-only cards are included.
+--
+-- total_value_* cover every card priced in that snapshot. pct_change covers only the
+-- matched_cards priced in both, same variant, so new listings do not read as growth.
 -- =================================================================================
 DROP TABLE IF EXISTS mv_set_value;
 CREATE TABLE mv_set_value AS
-WITH baseline AS (
-  SELECT c.set_id, SUM(fp.price_market) AS total, COUNT(*) AS priced_cards
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'baseline')
-    AND condition_id = 'NM' AND variant_key = 'normal' AND price_market > 0
+WITH totals AS (
+  SELECT
+    c.set_id,
+    SUM(pp.price_market) FILTER (WHERE pp.role = 'baseline') AS total_baseline,
+    COUNT(*)             FILTER (WHERE pp.role = 'baseline') AS priced_baseline,
+    SUM(pp.price_market) FILTER (WHERE pp.role = 'current')  AS total_current,
+    COUNT(*)             FILTER (WHERE pp.role = 'current')  AS priced_current
+  FROM mv_primary_price pp JOIN dim_card c ON c.card_id = pp.card_id
   GROUP BY c.set_id
 ),
-current AS (
-  SELECT c.set_id, SUM(fp.price_market) AS total, COUNT(*) AS priced_cards
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
-    AND condition_id = 'NM' AND variant_key = 'normal' AND price_market > 0
+matched AS (
+  SELECT c.set_id,
+         COUNT(*)              AS matched_cards,
+         SUM(m.price_baseline) AS total_baseline,
+         SUM(m.price_current)  AS total_current
+  FROM mv_matched_price m JOIN dim_card c ON c.card_id = m.card_id
   GROUP BY c.set_id
 )
 SELECT
@@ -269,16 +266,19 @@ SELECT
   s.release_date,
   s.printed_total,
   s.total AS catalog_total,
-  COALESCE(b.priced_cards, 0) AS priced_baseline,
-  COALESCE(cu.priced_cards, 0) AS priced_current,
-  ROUND(b.total,  2) AS total_value_baseline,
-  ROUND(cu.total, 2) AS total_value_current,
-  ROUND(100.0 * (cu.total - b.total) / NULLIF(b.total, 0), 1) AS pct_change,
-  ROUND(cu.total / NULLIF(cu.priced_cards, 0), 2) AS avg_card_value_current
+  t.priced_baseline,
+  t.priced_current,
+  ROUND(t.total_baseline, 2) AS total_value_baseline,
+  ROUND(t.total_current,  2) AS total_value_current,
+  COALESCE(m.matched_cards, 0) AS matched_cards,
+  ROUND(m.total_baseline, 2) AS total_value_baseline_matched,
+  ROUND(m.total_current,  2) AS total_value_current_matched,
+  ROUND(100.0 * (m.total_current - m.total_baseline) / NULLIF(m.total_baseline, 0), 1) AS pct_change,
+  ROUND(t.total_current / t.priced_current, 2) AS avg_card_value_current
 FROM dim_set s
-LEFT JOIN baseline b ON b.set_id = s.set_id
-LEFT JOIN current  cu ON cu.set_id = s.set_id
-WHERE cu.priced_cards IS NOT NULL;   -- only show sets present in the current snapshot
+JOIN totals t ON t.set_id = s.set_id
+LEFT JOIN matched m ON m.set_id = s.set_id
+WHERE t.priced_current > 0;   -- only show sets present in the current snapshot
 
 -- =================================================================================
 -- mv_pokemon_premium: rarity-controlled Pokemon valuations.
@@ -298,33 +298,10 @@ WHERE cu.priced_cards IS NOT NULL;   -- only show sets present in the current sn
 -- =================================================================================
 DROP TABLE IF EXISTS mv_pokemon_premium;
 CREATE TABLE mv_pokemon_premium AS
-WITH primary_variant_price AS (
-  SELECT
-    fp.card_id, c.rarity, c.set_id, c.pokemon_key, c.name AS card_name, c.number,
-    fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key
-          WHEN 'normal'           THEN 1
-          WHEN 'reverseHolofoil'  THEN 2
-          WHEN 'holofoil'         THEN 3
-          WHEN '1stEdition'       THEN 4
-          WHEN 'unlimited'        THEN 5
-          ELSE 9 END
-      ELSE
-        CASE fp.variant_key
-          WHEN 'holofoil'           THEN 1
-          WHEN 'reverseHolofoil'    THEN 2
-          WHEN 'normal'             THEN 3
-          WHEN '1stEditionHolofoil' THEN 4
-          WHEN 'unlimitedHolofoil'  THEN 5
-          ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp
-  JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE fp.condition_id = 'NM'
-    AND fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
-    AND fp.price_market > 0
+WITH card_price AS (
+  SELECT pp.card_id, c.rarity, c.set_id, c.pokemon_key, c.name AS card_name, c.number, pp.price_market
+  FROM mv_primary_price pp JOIN dim_card c ON c.card_id = pp.card_id
+  WHERE pp.role = 'current'
     AND c.rarity IS NOT NULL AND c.rarity <> ''
     AND c.pokemon_key IS NOT NULL AND c.pokemon_key <> ''
     -- Exclude promo sets: their (set,rarity) cohort spans million-print blister
@@ -333,11 +310,6 @@ WITH primary_variant_price AS (
     -- cleaner per-Pokemon premium from booster-pack cards only. (Note: this lifts
     -- the premium of popular Pokemon, whose bulk promos were diluting the median.)
     AND c.set_id NOT IN (SELECT set_id FROM dim_set WHERE name ILIKE '%Promo%' OR name ILIKE '%Black Star%')
-),
-card_price AS (
-  SELECT card_id, rarity, set_id, pokemon_key, card_name, number, price_market
-  FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id ORDER BY variant_priority, price_market DESC) = 1
 ),
 set_rarity_median AS (
   SELECT set_id, rarity, MEDIAN(price_market) AS m, COUNT(*) AS n
@@ -410,30 +382,13 @@ LEFT JOIN dim_pokemon p ON p.pokemon_key = a.pokemon_key;
 -- =================================================================================
 DROP TABLE IF EXISTS mv_pokemon_premium_change;
 CREATE TABLE mv_pokemon_premium_change AS
-WITH primary_variant_price AS (
-  SELECT
-    fp.card_id, fp.captured_at, c.rarity, c.set_id, c.pokemon_key, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE fp.condition_id='NM'
-    AND fp.captured_at IN (
-      SELECT captured_at FROM mv_snapshot_meta WHERE role IN ('baseline','current')
-    )
-    AND fp.price_market > 0
-    AND c.rarity IS NOT NULL AND c.rarity<>''
+WITH card_price AS (
+  SELECT pp.card_id, pp.captured_at, c.rarity, c.set_id, c.pokemon_key, pp.price_market
+  FROM mv_primary_price pp JOIN dim_card c ON c.card_id = pp.card_id
+  WHERE c.rarity IS NOT NULL AND c.rarity<>''
     AND c.pokemon_key IS NOT NULL AND c.pokemon_key<>''
     -- Exclude promo sets (heterogeneous supply makes cohort median meaningless).
     AND c.set_id NOT IN (SELECT set_id FROM dim_set WHERE name ILIKE '%Promo%' OR name ILIKE '%Black Star%')
-),
-card_price AS (
-  SELECT card_id, captured_at, rarity, set_id, pokemon_key, price_market
-  FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id, captured_at ORDER BY variant_priority, price_market DESC) = 1
 ),
 set_rarity_median AS (
   SELECT set_id, rarity, captured_at, MEDIAN(price_market) AS m, COUNT(*) AS n
@@ -495,28 +450,14 @@ WHERE j.card_count_baseline >= 5 AND j.card_count_current >= 5;
 -- =================================================================================
 DROP TABLE IF EXISTS mv_pokemon_premium_by_rarity;
 CREATE TABLE mv_pokemon_premium_by_rarity AS
-WITH primary_variant_price AS (
-  SELECT
-    fp.card_id, c.rarity, c.set_id, c.pokemon_key, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE fp.condition_id='NM'
-    AND fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-    AND fp.price_market > 0
+WITH card_price AS (
+  SELECT pp.card_id, c.rarity, c.set_id, c.pokemon_key, pp.price_market
+  FROM mv_primary_price pp JOIN dim_card c ON c.card_id = pp.card_id
+  WHERE pp.role = 'current'
     AND c.rarity IS NOT NULL AND c.rarity<>''
     AND c.pokemon_key IS NOT NULL AND c.pokemon_key<>''
     -- Exclude promo sets (heterogeneous supply makes cohort/rarity median meaningless).
     AND c.set_id NOT IN (SELECT set_id FROM dim_set WHERE name ILIKE '%Promo%' OR name ILIKE '%Black Star%')
-),
-card_price AS (
-  SELECT card_id, rarity, set_id, pokemon_key, price_market
-  FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id ORDER BY variant_priority, price_market DESC) = 1
 ),
 rarity_median AS (SELECT rarity, MEDIAN(price_market) AS m FROM card_price GROUP BY rarity)
 SELECT
@@ -543,7 +484,7 @@ DROP TABLE IF EXISTS mv_artist_premium;
 CREATE TABLE mv_artist_premium AS
 WITH current AS (
   SELECT c.artist, c.rarity, fp.price_market
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
+  FROM _price fp JOIN dim_card c ON c.card_id = fp.card_id
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
     AND condition_id = 'NM' AND variant_key = 'normal'
     AND price_market > 0
@@ -580,7 +521,7 @@ DROP TABLE IF EXISTS mv_variant_premium;
 CREATE TABLE mv_variant_premium AS
 WITH snap AS (
   SELECT card_id, variant_key, price_market
-  FROM fact_price
+  FROM _price
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role = 'current')
     AND condition_id = 'NM' AND price_market > 0
 ),
@@ -640,7 +581,7 @@ WITH pivoted AS (
     MAX(CASE WHEN condition_id='MP'  THEN price_market END) AS mp,
     MAX(CASE WHEN condition_id='HP'  THEN price_market END) AS hp,
     MAX(CASE WHEN condition_id='DMG' THEN price_market END) AS dmg
-  FROM fact_price fp
+  FROM _price fp
   JOIN dim_card c ON c.card_id = fp.card_id
   JOIN dim_set  s ON s.set_id  = c.set_id
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
@@ -701,30 +642,17 @@ FROM pivoted;
 -- =================================================================================
 DROP TABLE IF EXISTS mv_buy_signals;
 CREATE TABLE mv_buy_signals AS
-WITH primary_variant_price AS (
+WITH card_primary AS (
   SELECT
-    fp.card_id, fp.variant_key, c.set_id, c.rarity, c.pokemon_key, c.name, c.number,
+    pp.card_id, pp.variant_key, c.set_id, c.rarity, c.pokemon_key, c.name, c.number,
     c.supertype, s.name AS set_name, s.release_date,
-    fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key
-          WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key
-          WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp
-  JOIN dim_card c ON c.card_id = fp.card_id
+    pp.price_market
+  FROM mv_primary_price pp
+  JOIN dim_card c ON c.card_id = pp.card_id
   JOIN dim_set  s ON s.set_id  = c.set_id
-  WHERE fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-    AND fp.condition_id = 'NM' AND fp.price_market > 0
+  WHERE pp.role = 'current'
     AND c.rarity IS NOT NULL AND c.rarity <> ''
     AND c.supertype IN ('Pokémon','Trainer')  -- exclude Energy: foil Energies in old sets distort the Common-rarity cohort
-),
-card_primary AS (
-  SELECT * FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id ORDER BY variant_priority, price_market DESC) = 1
 ),
 -- Cohort median per (set, rarity); require >= 5 cards so the median is informative.
 -- Excludes promo sets because their cards have wildly heterogeneous supply (from
@@ -745,7 +673,7 @@ cohort AS (
 -- Liquidity proxy: card has both NM and at least one played-condition price
 liquidity AS (
   SELECT DISTINCT card_id, variant_key
-  FROM fact_price
+  FROM _price
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
     AND price_market > 0
     AND condition_id IN ('LP','MP','HP','DMG')
@@ -813,28 +741,17 @@ LEFT JOIN dim_pokemon p ON p.pokemon_key = s.pokemon_key;
 -- =================================================================================
 DROP TABLE IF EXISTS mv_sell_signals;
 CREATE TABLE mv_sell_signals AS
-WITH primary_variant_price AS (
+WITH card_primary AS (
   SELECT
-    fp.card_id, fp.variant_key, c.set_id, c.rarity, c.pokemon_key, c.name, c.number,
+    pp.card_id, pp.variant_key, c.set_id, c.rarity, c.pokemon_key, c.name, c.number,
     c.supertype, s.name AS set_name, s.release_date,
-    fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp
-  JOIN dim_card c ON c.card_id = fp.card_id
+    pp.price_market
+  FROM mv_primary_price pp
+  JOIN dim_card c ON c.card_id = pp.card_id
   JOIN dim_set  s ON s.set_id  = c.set_id
-  WHERE fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-    AND fp.condition_id='NM' AND fp.price_market > 0
-    AND c.rarity IS NOT NULL AND c.rarity<>''
+  WHERE pp.role = 'current'
+    AND c.rarity IS NOT NULL AND c.rarity <> ''
     AND c.supertype IN ('Pokémon','Trainer')  -- exclude Energy: foil Energies distort Common-rarity cohorts
-),
-card_primary AS (
-  SELECT * FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id ORDER BY variant_priority, price_market DESC) = 1
 ),
 cohort AS (
   -- (set_id, rarity) cohort baseline. Excludes promo sets because their cards
@@ -903,7 +820,7 @@ WITH latest_inventory AS (
 ),
 latest_price AS (
   SELECT card_id, variant_key, condition_id, price_market
-  FROM fact_price
+  FROM _price
   WHERE captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
 )
 SELECT
@@ -929,24 +846,38 @@ LEFT JOIN latest_price lp ON lp.card_id = i.card_id
 -- =================================================================================
 -- mv_inventory_snapshot_history: per-snapshot total inventory value, lets you
 -- see how the collection has moved over time.
+--
+-- Inventory has one row per day but prices can have several captures that day, so each
+-- inventory row takes the latest one. Copies with no market price that day still count in
+-- the copy and card totals; unpriced_copies says how many the values leave out.
 -- =================================================================================
 DROP TABLE IF EXISTS mv_inventory_snapshot_history;
 CREATE TABLE mv_inventory_snapshot_history AS
+WITH daily_price AS (
+  SELECT captured_at::DATE AS price_date, card_id, variant_key, condition_id,
+         price_market, price_low, price_high
+  FROM _price
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY captured_at::DATE, card_id, variant_key, condition_id
+    ORDER BY CASE WHEN source_id = 'tcgplayer' THEN 0 ELSE 1 END, source_id, captured_at DESC
+  ) = 1
+)
 SELECT
   i.snapshot_date,
   COUNT(DISTINCT i.card_id)                                  AS unique_cards,
   SUM(i.qty)                                                 AS total_copies,
   COUNT(DISTINCT c.set_id)                                   AS distinct_sets,
   COUNT(DISTINCT c.pokemon_key) FILTER (WHERE c.supertype LIKE 'Pok%') AS distinct_pokemon,
+  COALESCE(SUM(i.qty) FILTER (WHERE fp.price_market IS NULL), 0) AS unpriced_copies,
   ROUND(SUM(i.qty * fp.price_market), 2)                     AS value_at_snapshot_market,
   ROUND(SUM(i.qty * fp.price_low),    2)                     AS value_at_snapshot_low,
   ROUND(SUM(i.qty * fp.price_high),   2)                     AS value_at_snapshot_high
 FROM fact_inventory_snapshot i
 JOIN dim_card c ON c.card_id = i.card_id
-JOIN fact_price fp ON fp.card_id = i.card_id
-                  AND fp.variant_key = i.variant_key
-                  AND fp.condition_id = i.condition_id
-                  AND fp.captured_at::DATE = i.snapshot_date
+LEFT JOIN daily_price fp ON fp.card_id = i.card_id
+                        AND fp.variant_key = i.variant_key
+                        AND fp.condition_id = i.condition_id
+                        AND fp.price_date = i.snapshot_date
 GROUP BY i.snapshot_date
 ORDER BY i.snapshot_date;
 
@@ -957,29 +888,13 @@ ORDER BY i.snapshot_date;
 -- =================================================================================
 DROP TABLE IF EXISTS mv_set_completion;
 CREATE TABLE mv_set_completion AS
-WITH primary_variant_price AS (
-  SELECT
-    fp.card_id, c.set_id, fp.price_market,
-    CASE
-      WHEN c.rarity IN ('Common','Uncommon','Rare') THEN
-        CASE fp.variant_key WHEN 'normal' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'holofoil' THEN 3 ELSE 9 END
-      ELSE
-        CASE fp.variant_key WHEN 'holofoil' THEN 1 WHEN 'reverseHolofoil' THEN 2 WHEN 'normal' THEN 3 ELSE 9 END
-    END AS variant_priority
-  FROM fact_price fp JOIN dim_card c ON c.card_id = fp.card_id
-  WHERE fp.captured_at = (SELECT captured_at FROM mv_snapshot_meta WHERE role='current')
-    AND fp.condition_id='NM' AND fp.price_market > 0
-),
-canonical_price AS (
-  SELECT card_id, set_id, price_market
-  FROM primary_variant_price
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY card_id ORDER BY variant_priority, price_market DESC) = 1
-),
-set_totals AS (
-  SELECT set_id,
-         COUNT(*)                 AS priced_cards_in_set,
-         ROUND(SUM(price_market), 2) AS total_set_value_nm
-  FROM canonical_price GROUP BY set_id
+WITH set_totals AS (
+  SELECT c.set_id,
+         COUNT(*)                       AS priced_cards_in_set,
+         ROUND(SUM(pp.price_market), 2) AS total_set_value_nm
+  FROM mv_primary_price pp JOIN dim_card c ON c.card_id = pp.card_id
+  WHERE pp.role = 'current'
+  GROUP BY c.set_id
 ),
 inventory_per_set AS (
   SELECT c.set_id,
@@ -1018,6 +933,8 @@ ORDER BY ips.owned_value DESC;
 -- Summary: counts of each materialized view, sanity check.
 -- =================================================================================
 SELECT 'mv_top_movers'                AS view, COUNT(*) AS rows FROM mv_top_movers
+UNION ALL SELECT 'mv_primary_price',           COUNT(*) FROM mv_primary_price
+UNION ALL SELECT 'mv_matched_price',           COUNT(*) FROM mv_matched_price
 UNION ALL SELECT 'mv_pokemon_index',           COUNT(*) FROM mv_pokemon_index
 UNION ALL SELECT 'mv_pokemon_premium',         COUNT(*) FROM mv_pokemon_premium
 UNION ALL SELECT 'mv_pokemon_premium_by_rarity',COUNT(*) FROM mv_pokemon_premium_by_rarity

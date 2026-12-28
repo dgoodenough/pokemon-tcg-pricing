@@ -21,6 +21,12 @@ if ((Split-Path -Leaf $CsvPath) -match '_(\d{8})_(\d{6})\.csv$') {
 if (-not $captureAt) { throw 'Could not extract capture datetime from filename.' }
 Write-Host "Capture timestamp: $captureAt"
 
+# ---------- Schema check ----------
+# The import deletes the old snapshot before loading the new one, so stop here if the
+# database predates the shadowless variants.
+$variantCount = & $script:DuckDb -csv $script:DbPath "SELECT COUNT(*) AS n FROM dim_variant WHERE variant_key IN ('shadowless','shadowlessHolofoil');" | Select-Object -Last 1
+if ("$variantCount".Trim() -ne '2') { throw 'dim_variant has no shadowless variants. Run scripts/schema.sql against the database first (see README).' }
+
 # ---------- Set-name resolver ----------
 # Strip TCGPlayer's prefixes ("SWSH08: ", "SV01: ", "SM - ") and accept either match.
 # We build a (normalized_name -> set_id) lookup from dim_set.
@@ -74,7 +80,7 @@ $tcgSetAliases = @{
 
     # ---- WOTC ----
     'Base Set'                         = 'base1'
-    'Base Set (Shadowless)'            = 'base1'   # shadowless is a printing of Base Set
+    'Base Set (Shadowless)'            = 'base1'   # same cards as Base Set; the SQL below moves them to shadowless variants
     'WoTC Promo'                       = 'basep'
 
     # ---- EX/DP/HGSS era promos ----
@@ -323,18 +329,54 @@ Invoke-Duck -Sql $cleanup
 
 $sql = @"
 DROP TABLE IF EXISTS stage_tcg;
-CREATE TABLE stage_tcg AS SELECT * FROM read_csv_auto('$($stagingCsv -replace '\\','/')', header=true);
+-- all_varchar: type sniffing turns an all-numeric number column into BIGINT, and the join
+-- below then fails on dim_card numbers such as 'SM166'. DISTINCT drops repeated file lines.
+CREATE TABLE stage_tcg AS
+SELECT ROW_NUMBER() OVER () AS stage_id, *
+FROM (SELECT DISTINCT * FROM read_csv_auto('$($stagingCsv -replace '\\','/')', header=true, all_varchar=true));
 
--- Resolve to card_id via (set_id, number_norm)
+-- Resolve to card_id via (set_id, number_norm). A few sets reuse a number for different
+-- cards (Celebrations Classic Collection has four cards numbered 15). There the product
+-- name must pick exactly one card; otherwise the row is quarantined, not guessed.
+--
+-- Base Set (Shadowless) shares set_id 'base1' with Base Set, so the printing has to live in
+-- the variant. 1st Edition rows keep their variant: every 1st Edition Base card is shadowless.
 DROP TABLE IF EXISTS resolved_tcg;
 CREATE TABLE resolved_tcg AS
+WITH candidate AS (
+  SELECT
+    s.stage_id,
+    c.card_id,
+    starts_with(regexp_replace(lower(s.product_name), '[^a-z0-9]', '', 'g'),
+                regexp_replace(lower(c.name),         '[^a-z0-9]', '', 'g')) AS name_matches
+  FROM stage_tcg s
+  JOIN dim_card c
+    ON c.set_id = s.set_id_guessed
+    AND c.number = s.number_norm
+),
+picked AS (
+  SELECT
+    stage_id,
+    CASE WHEN COUNT(*) = 1                             THEN MAX(card_id)
+         WHEN COUNT(*) FILTER (WHERE name_matches) = 1 THEN MAX(card_id) FILTER (WHERE name_matches)
+    END AS card_id
+  FROM candidate
+  GROUP BY stage_id
+)
 SELECT
-  s.*,
-  c.card_id
+  s.* REPLACE (
+    CASE WHEN lower(s.set_name_raw) = 'base set (shadowless)' THEN
+      CASE s.variant_key
+        WHEN 'normal'            THEN 'shadowless'
+        WHEN 'unlimited'         THEN 'shadowless'
+        WHEN 'holofoil'          THEN 'shadowlessHolofoil'
+        WHEN 'unlimitedHolofoil' THEN 'shadowlessHolofoil'
+        ELSE s.variant_key END
+    ELSE s.variant_key END AS variant_key
+  ),
+  p.card_id
 FROM stage_tcg s
-LEFT JOIN dim_card c
-  ON c.set_id = s.set_id_guessed
-  AND c.number = s.number_norm;
+LEFT JOIN picked p USING (stage_id);
 
 SELECT
   COUNT(*) AS total_rows,
@@ -344,37 +386,146 @@ SELECT
   SUM(CASE WHEN condition_id_guessed IS NULL OR condition_id_guessed = '' THEN 1 ELSE 0 END) AS unmatched_condition
 FROM resolved_tcg;
 
--- Insert matched rows into fact_price
+-- Several TCGPlayer products can still land on one (card, variant, condition) key.
+-- Quantities are summed. The price comes whole from one row, never blended:
+--   has a market price > lowest market price > lowest low price > lowest TCGplayer Id.
+-- Lowest, because the extra products are usually special versions of the plain card.
+DROP TABLE IF EXISTS keyed_tcg;
+CREATE TABLE keyed_tcg AS
+WITH typed AS (
+  SELECT
+    card_id,
+    variant_key,
+    condition_id_guessed                     AS condition_id,
+    row_id,
+    set_name_raw,
+    product_name,
+    TRY_CAST(low AS DECIMAL(10,2))           AS price_low,
+    TRY_CAST(market AS DECIMAL(10,2))        AS price_market,
+    TRY_CAST(low_with_ship AS DECIMAL(10,2)) AS price_high,
+    TRY_CAST(total_qty AS INTEGER)           AS qty
+  FROM resolved_tcg
+  WHERE card_id IS NOT NULL
+    AND condition_id_guessed <> ''
+)
+SELECT
+  *,
+  COUNT(*) OVER (PARTITION BY card_id, variant_key, condition_id) AS rows_in_key,
+  SUM(qty) OVER (PARTITION BY card_id, variant_key, condition_id) AS key_qty,
+  ROW_NUMBER() OVER (
+    PARTITION BY card_id, variant_key, condition_id
+    ORDER BY CASE WHEN price_market > 0 THEN 0 ELSE 1 END,
+             price_market NULLS LAST,
+             price_low NULLS LAST,
+             TRY_CAST(row_id AS BIGINT) NULLS LAST,
+             row_id, set_name_raw, product_name
+  ) AS price_rank
+FROM typed;
+
+-- Insert one row per key into fact_price. No ON CONFLICT: the cleanup step already removed
+-- this snapshot, so a conflict here is a bug and should fail loudly.
 INSERT INTO fact_price (captured_at, card_id, variant_key, condition_id, source_id, price_low, price_market, price_mid, price_high, listing_count)
 SELECT
   TIMESTAMP '$captureAt' AS captured_at,
   card_id,
   variant_key,
-  condition_id_guessed AS condition_id,
-  'tcgplayer'          AS source_id,
-  TRY_CAST(low AS DECIMAL(10,2))           AS price_low,
-  TRY_CAST(market AS DECIMAL(10,2))        AS price_market,
-  NULL                                     AS price_mid,
-  TRY_CAST(low_with_ship AS DECIMAL(10,2)) AS price_high,
-  TRY_CAST(total_qty AS INTEGER)           AS listing_count
-FROM resolved_tcg
-WHERE card_id IS NOT NULL
-  AND condition_id_guessed <> ''
-ON CONFLICT (captured_at, card_id, variant_key, condition_id, source_id) DO NOTHING;
+  condition_id,
+  'tcgplayer'            AS source_id,
+  price_low,
+  price_market,
+  NULL                   AS price_mid,
+  price_high,
+  key_qty                AS listing_count
+FROM keyed_tcg
+WHERE price_rank = 1;
+
+-- Re-import repair: earlier versions of this script filed Shadowless copies under the
+-- Base Set variants, and copied shared-number rows onto every card with that number.
+-- Remove rows this same file would have written that way and no longer does. Everything
+-- else on this date stays, including rows that came from a later export the same day.
+DELETE FROM fact_inventory_snapshot AS i
+WHERE i.snapshot_date = DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE
+  AND EXISTS (
+    SELECT 1
+    FROM stage_tcg s
+    JOIN dim_card c ON c.set_id = s.set_id_guessed AND c.number = s.number_norm
+    WHERE c.card_id = i.card_id
+      AND s.variant_key = i.variant_key
+      AND s.condition_id_guessed = i.condition_id
+      AND TRY_CAST(s.total_qty AS INTEGER) = i.qty
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM keyed_tcg k
+    WHERE k.card_id = i.card_id
+      AND k.variant_key = i.variant_key
+      AND k.condition_id = i.condition_id
+      AND k.key_qty > 0
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM fact_price later
+    WHERE later.source_id = 'tcgplayer'
+      AND later.card_id = i.card_id
+      AND later.variant_key = i.variant_key
+      AND later.condition_id = i.condition_id
+      AND later.captured_at::DATE = i.snapshot_date
+      AND later.captured_at > TIMESTAMP '$captureAt'
+      AND later.listing_count = i.qty
+  );
+
+-- Inventory keeps one row per day, so with several exports in a day the latest one that
+-- lists a key decides its quantity, whatever order the files are imported in.
+-- fact_price.listing_count holds the quantity each export reported.
+--
+-- This file reports zero copies: remove the row if an earlier export that day wrote it.
+DELETE FROM fact_inventory_snapshot AS i
+WHERE i.snapshot_date = DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE
+  AND EXISTS (
+    SELECT 1
+    FROM keyed_tcg k
+    WHERE k.card_id = i.card_id
+      AND k.variant_key = i.variant_key
+      AND k.condition_id = i.condition_id
+      AND k.key_qty = 0
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM fact_price earlier
+    WHERE earlier.source_id = 'tcgplayer'
+      AND earlier.card_id = i.card_id
+      AND earlier.variant_key = i.variant_key
+      AND earlier.condition_id = i.condition_id
+      AND earlier.captured_at::DATE = i.snapshot_date
+      AND earlier.captured_at < TIMESTAMP '$captureAt'
+      AND earlier.listing_count = i.qty
+  );
 
 -- Dual-write: rows with Total Quantity > 0 are the seller's actual inventory.
 -- Upsert into fact_inventory_snapshot keyed by snapshot_date (no time-of-day).
+-- key_qty is already the total for the key, so re-importing the file does not add to it.
+-- Keys that a later export the same day also lists are left to that export.
 INSERT INTO fact_inventory_snapshot (snapshot_date, card_id, variant_key, condition_id, qty)
 SELECT
   DATE_TRUNC('day', TIMESTAMP '$captureAt')::DATE AS snapshot_date,
   card_id,
   variant_key,
-  condition_id_guessed AS condition_id,
-  TRY_CAST(total_qty AS INTEGER) AS qty
-FROM resolved_tcg
-WHERE card_id IS NOT NULL
-  AND condition_id_guessed <> ''
-  AND TRY_CAST(total_qty AS INTEGER) > 0
+  condition_id,
+  key_qty AS qty
+FROM keyed_tcg k
+WHERE price_rank = 1
+  AND key_qty > 0
+  AND NOT EXISTS (
+    SELECT 1
+    FROM fact_price later
+    WHERE later.source_id = 'tcgplayer'
+      AND later.card_id = k.card_id
+      AND later.variant_key = k.variant_key
+      AND later.condition_id = k.condition_id
+      AND later.captured_at::DATE = TIMESTAMP '$captureAt'::DATE
+      AND later.captured_at > TIMESTAMP '$captureAt'
+      AND later.listing_count IS NOT NULL
+  )
 ON CONFLICT (snapshot_date, card_id, variant_key, condition_id) DO UPDATE SET qty = excluded.qty;
 
 -- Quarantine unmatched rows into card_alias so we can review patterns
@@ -396,7 +547,15 @@ ON CONFLICT (source_id, external_id) DO NOTHING;
 -- Stats
 SELECT 'fact_price total rows' AS metric, COUNT(*) AS n FROM fact_price
 UNION ALL SELECT 'distinct cards with prices', COUNT(DISTINCT card_id) FROM fact_price
-UNION ALL SELECT 'card_alias quarantine rows', COUNT(*) FROM card_alias WHERE card_id IS NULL;
+UNION ALL SELECT 'card_alias quarantine rows', COUNT(*) FROM card_alias WHERE card_id IS NULL
+UNION ALL SELECT 'keys shared by several products', COUNT(*) FROM keyed_tcg WHERE rows_in_key > 1 AND price_rank = 1;
+
+-- Every row behind a shared key. The full list stays in keyed_tcg until the next import.
+SELECT card_id, variant_key, condition_id, row_id AS tcgplayer_id, set_name_raw, product_name,
+       price_market, qty, price_rank = 1 AS price_used
+FROM keyed_tcg
+WHERE rows_in_key > 1
+ORDER BY card_id, variant_key, condition_id, price_rank;
 "@
 Write-Host 'Loading staging table and resolving...'
 Invoke-Duck -Sql $sql
